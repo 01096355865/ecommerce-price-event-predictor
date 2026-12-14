@@ -1,31 +1,50 @@
-import json  # 1. Load configuration settings from meta.json
-import lightgbm as lgb  # 2. Load and run saved LightGBM .txt models
-import numpy as np  # 3. Math helpers such as np.expm1 to invert log1p
-import pandas as pd  # 4. Build input DataFrames matching training features
-import streamlit as st  # 5. Build the interactive web UI
+import json
+import lightgbm as lgb
+import numpy as np
+import pandas as pd
+import streamlit as st
 
-# 6. Configure page title and layout
 st.set_page_config(
     page_title="E-Commerce Price & Event Predictor",
     layout="wide",
 )
 
 
-# 7. Cache models and meta.json once per session/process for faster inference
 @st.cache_resource
 def load_artifacts(meta_path: str = "meta.json"):
     with open(meta_path, "r", encoding="utf-8") as f:
         meta = json.load(f)
 
-    # 8. Load price and event LightGBM boosters
     price_model = lgb.Booster(model_file=meta.get("price_model_file", "price_model.txt"))
     event_model = lgb.Booster(model_file=meta.get("event_model_file", "event_model.txt"))
     return meta, price_model, event_model
 
 
+def align_categoricals(df: pd.DataFrame, model: lgb.Booster, fallback_cols: set) -> pd.DataFrame:
+    df = df.copy()
+    cat_cols = [
+        c
+        for c in df.columns
+        if df[c].dtype == "object" or str(df[c].dtype).startswith("string") or c in fallback_cols
+    ]
+    model_cats = getattr(model, "pandas_categorical", None) or []
+    cat_idx = 0
+
+    for col in cat_cols:
+        if cat_idx < len(model_cats) and model_cats[cat_idx] is not None:
+            allowed = list(model_cats[cat_idx])
+            val = df[col].iloc[0]
+            if val not in allowed and len(allowed) > 0:
+                val = allowed[0]
+            df[col] = pd.Series([val], dtype=pd.CategoricalDtype(categories=allowed, ordered=False))
+            cat_idx += 1
+        else:
+            df[col] = df[col].astype("category")
+    return df
+
+
 meta, price_model, event_model = load_artifacts()
 
-# 9. Read feature names, classes, and UI options from meta.json with safe fallbacks
 price_features = meta.get("price_features", price_model.feature_name())
 event_features = meta.get("event_features", event_model.feature_name())
 event_classes = meta.get("event_classes", ["view", "cart", "purchase"])
@@ -35,7 +54,6 @@ brands = meta.get("brands", ["samsung", "apple", "xiaomi", "other"])
 st.title("E-Commerce Price & Event Predictor")
 st.caption("Interactive Streamlit app powered by LightGBM models")
 
-# 10. Split UI into two columns: price prediction and event prediction
 col_price, col_event = st.columns(2)
 
 with col_price:
@@ -48,7 +66,6 @@ with col_price:
     n_users_input = st.number_input("Unique Users (n_users)", min_value=1, value=80, step=5)
 
     if st.button("Predict Price", type="primary"):
-        # 11. Initialize all expected features to 0, then populate available inputs
         row_p = {feat: 0 for feat in price_features}
         for k, v in {
             "category_id": cat_input,
@@ -62,11 +79,8 @@ with col_price:
                 row_p[k] = v
 
         df_p = pd.DataFrame([row_p])[price_features]
-        # 12. Cast string/object columns to category dtype for LightGBM
-        for col in df_p.select_dtypes(include=["object", "string"]).columns:
-            df_p[col] = df_p[col].astype("category")
+        df_p = align_categoricals(df_p, price_model, {"category_id", "brand", "cat_1", "cat_2", "cat_3"})
 
-        # 13. Model predicts log_price; invert with np.expm1 for original price scale
         pred_log_price = float(price_model.predict(df_p)[0])
         pred_price = max(0.0, float(np.expm1(pred_log_price)))
         st.success(f"Predicted Price: **{pred_price:,.2f}**")
@@ -96,10 +110,8 @@ with col_event:
                 row_e[k] = v
 
         df_e = pd.DataFrame([row_e])[event_features]
-        for col in df_e.select_dtypes(include=["object", "string"]).columns:
-            df_e[col] = df_e[col].astype("category")
+        df_e = align_categoricals(df_e, event_model, {"category_id", "brand", "cat_1", "cat_2", "cat_3"})
 
-        # 14. Multiclass LGBMClassifier outputs class probabilities
         probs = event_model.predict(df_e)[0]
         best_idx = int(np.argmax(probs))
         best_class = event_classes[best_idx] if best_idx < len(event_classes) else str(best_idx)
